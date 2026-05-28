@@ -283,6 +283,55 @@ namespace Oxide.Plugins
             StampInteraction(bid);
         }
 
+        // per-player throttle so we don't run a Vis sphere query on every single trigger pull
+        readonly Dictionary<ulong, int> lastFireStampUnix = new Dictionary<ulong, int>();
+
+        // Gunfire within FireProximityRadius of a building stamps interaction. Catches the
+        // raiders-shooting-the-walls case the door/loot/damage hooks miss. Throttled per
+        // shooter so a player mag-dumping doesn't burn the CPU on sphere queries.
+        void OnWeaponFired(BaseProjectile projectile, BasePlayer player)
+        {
+            if (player == null) return;
+            var now = NowUnix();
+            if (lastFireStampUnix.TryGetValue(player.userID, out var last)
+                && now - last < config.WeaponFire.PerShooterCooldownSeconds) return;
+            lastFireStampUnix[player.userID] = now;
+            StampInteractionNearPosition(player.transform.position, config.WeaponFire.ProximityRadius);
+        }
+
+        // Same surface for rocket launches and thrown explosives — also "weapon fire."
+        void OnRocketLaunched(BasePlayer player, BaseEntity entity)
+        {
+            if (player == null) return;
+            StampInteractionNearPosition(player.transform.position, config.WeaponFire.ProximityRadius);
+        }
+
+        void OnExplosiveThrown(BasePlayer player, BaseEntity entity)
+        {
+            if (player == null) return;
+            StampInteractionNearPosition(player.transform.position, config.WeaponFire.ProximityRadius);
+        }
+
+        // Finds the nearest BuildingBlock to a position and stamps its building. Used by
+        // the weapon-fire hooks to attribute gunfire to a specific base.
+        void StampInteractionNearPosition(Vector3 pos, float radius)
+        {
+            var hits = new List<BuildingBlock>();
+            Vis.Entities<BuildingBlock>(pos, radius, hits);
+            if (hits.Count == 0) return;
+
+            BuildingBlock nearest = null;
+            float bestSqr = float.MaxValue;
+            foreach (var b in hits)
+            {
+                if (b == null || b.IsDestroyed) continue;
+                var d = (b.transform.position - pos).sqrMagnitude;
+                if (d < bestSqr) { bestSqr = d; nearest = b; }
+            }
+            if (nearest == null) return;
+            StampInteraction(nearest.buildingID);
+        }
+
         void StampInteraction(uint bid)
         {
             if (buildings.TryGetValue(bid, out var s)) s.LastInteractionUnix = NowUnix();
@@ -503,6 +552,9 @@ namespace Oxide.Plugins
 
             sig.SleeperRecency = ComputeSleeperRecency(state, now);
 
+            sig.NearestMonumentDistance = ComputeNearestMonumentDistance(state);
+            sig.NearMonument = sig.NearestMonumentDistance < config.MonumentProximity.HighValueRange;
+
             sig.MatchesSpamProfile =
                 totalBb > 0
                 && totalBb <= config.SpamDetection.MaxBlocks
@@ -531,6 +583,35 @@ namespace Oxide.Plugins
                 if ((now - seen) < hours * 3600) return false;
             }
             return true;
+        }
+
+        // Returns distance in meters from a representative block in the building to the
+        // nearest monument. float.MaxValue if no blocks or no monuments loaded.
+        float ComputeNearestMonumentDistance(BuildingState state)
+        {
+            if (state.BuildingBlocks.Count == 0) return float.MaxValue;
+            if (TerrainMeta.Path == null || TerrainMeta.Path.Monuments == null) return float.MaxValue;
+
+            Vector3 bbPos = Vector3.zero;
+            bool found = false;
+            foreach (var bbId in state.BuildingBlocks)
+            {
+                var bb = BaseNetworkable.serverEntities.Find(new NetworkableId(bbId)) as BuildingBlock;
+                if (bb == null || bb.IsDestroyed) continue;
+                bbPos = bb.transform.position;
+                found = true;
+                break;
+            }
+            if (!found) return float.MaxValue;
+
+            float minDist = float.MaxValue;
+            foreach (var mon in TerrainMeta.Path.Monuments)
+            {
+                if (mon == null) continue;
+                float d = Vector3.Distance(bbPos, mon.transform.position);
+                if (d < minDist) minDist = d;
+            }
+            return minDist;
         }
 
         float ComputeSleeperRecency(BuildingState state, int now)
@@ -631,6 +712,12 @@ namespace Oxide.Plugins
               + s.Upkeep        * w.Upkeep
               + s.Investment    * w.Investment
               + s.SleeperRecency* w.Sleeper;
+
+            // Bases close to a monument get a stricter rubric — bias the composite down
+            // so a building 100m from Launch Site needs more activity to stay Active than
+            // one in the woods. See SPEC.md §2.7.
+            if (s.NearMonument)
+                composite -= config.MonumentProximity.CompositeBias;
 
             int wipeDays = wipeAgeSeconds / 86400;
             float shift = 0f;
@@ -848,11 +935,13 @@ namespace Oxide.Plugins
         float ComputeComposite(BuildingSignals s)
         {
             var w = config.Signals.Weights;
-            return s.OwnerRecency * w.OwnerRecency
-                 + s.Interaction  * w.Interaction
-                 + s.Upkeep       * w.Upkeep
-                 + s.Investment   * w.Investment
-                 + s.SleeperRecency * w.Sleeper;
+            float c = s.OwnerRecency * w.OwnerRecency
+                    + s.Interaction  * w.Interaction
+                    + s.Upkeep       * w.Upkeep
+                    + s.Investment   * w.Investment
+                    + s.SleeperRecency * w.Sleeper;
+            if (s.NearMonument) c -= config.MonumentProximity.CompositeBias;
+            return c;
         }
 
         ulong ResolveSteamId(string s)
@@ -967,6 +1056,26 @@ namespace Oxide.Plugins
                     Investment = 0f, SleeperRecency = 0f, TotalBlocks = 0,
                 }, 20, Classification.Active);
 
+            // borderline-active base near a monument should tip to Stale
+            // composite without bias = 0.7*40 + 0.7*25 + 0.5*20 + 0.7*10 + 0.7*5 = 64
+            // composite with bias = 64 - 15 = 49 → Stale (ActiveMin=60, StaleMin=30)
+            Case("borderline base near monument tips to Stale",
+                new BuildingSignals
+                {
+                    OwnerRecency = 0.7f, Interaction = 0.7f, Upkeep = 0.5f,
+                    Investment = 0.7f, SleeperRecency = 0.7f, TotalBlocks = 50, OwnerCount = 1,
+                    NearMonument = true, NearestMonumentDistance = 80f,
+                }, 10, Classification.Stale);
+
+            // same building far from a monument stays Active
+            Case("same base far from monument stays Active",
+                new BuildingSignals
+                {
+                    OwnerRecency = 0.7f, Interaction = 0.7f, Upkeep = 0.5f,
+                    Investment = 0.7f, SleeperRecency = 0.7f, TotalBlocks = 50, OwnerCount = 1,
+                    NearMonument = false, NearestMonumentDistance = 800f,
+                }, 10, Classification.Active);
+
             sb.Insert(0, $"Self-tests: {pass} passed, {fail} failed\n");
             return sb.ToString();
         }
@@ -1050,6 +1159,7 @@ namespace Oxide.Plugins
             public bool MatchesSpamProfile;
             public bool InRaidGrace;
             public bool InNewPlayerGrace;
+            public bool NearMonument;
 
             public int TotalBlocks;
             public int OwnerCount;
@@ -1058,6 +1168,7 @@ namespace Oxide.Plugins
             public float TwigFraction;
             public int NewestOwnerSeenUnix;
             public bool AnyTcEverAuthed;
+            public float NearestMonumentDistance;
         }
 
         class BuildingState
@@ -1111,6 +1222,8 @@ namespace Oxide.Plugins
             public SpamDetectionConfig SpamDetection = new SpamDetectionConfig();
             public RaidGraceConfig RaidGrace = new RaidGraceConfig();
             public NewPlayerGraceConfig NewPlayerGrace = new NewPlayerGraceConfig();
+            public MonumentProximityConfig MonumentProximity = new MonumentProximityConfig();
+            public WeaponFireConfig WeaponFire = new WeaponFireConfig();
             public DecayPassConfig DecayPass = new DecayPassConfig();
             public ModesConfig Modes = new ModesConfig();
 
@@ -1130,6 +1243,8 @@ namespace Oxide.Plugins
                 if (SpamDetection == null) SpamDetection = new SpamDetectionConfig();
                 if (RaidGrace == null) RaidGrace = new RaidGraceConfig();
                 if (NewPlayerGrace == null) NewPlayerGrace = new NewPlayerGraceConfig();
+                if (MonumentProximity == null) MonumentProximity = new MonumentProximityConfig();
+                if (WeaponFire == null) WeaponFire = new WeaponFireConfig();
                 if (DecayPass == null) DecayPass = new DecayPassConfig();
                 if (Modes == null) Modes = new ModesConfig();
             }
@@ -1201,6 +1316,25 @@ namespace Oxide.Plugins
         public class NewPlayerGraceConfig
         {
             public int WindowDays = 14;
+        }
+
+        public class MonumentProximityConfig
+        {
+            // A building within HighValueRange meters of any monument is treated as
+            // occupying valuable real estate. The classifier subtracts CompositeBias
+            // from its score, making it tip toward Stale/Abandoned earlier than an
+            // equivalent woods base.
+            public float HighValueRange = 150f;
+            public float CompositeBias = 15f;
+        }
+
+        public class WeaponFireConfig
+        {
+            // Radius around a gunshot in which we consider a building "engaged with."
+            // 30m catches the raid-siege case without false-positives from hunters
+            // a quarter-grid away.
+            public float ProximityRadius = 30f;
+            public int PerShooterCooldownSeconds = 5;
         }
 
         public class DecayPassConfig
